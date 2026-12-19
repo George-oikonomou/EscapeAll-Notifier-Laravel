@@ -49,8 +49,8 @@ class WebhookTest extends TestCase
     public function test_webhook_accepts_correct_secret(): void
     {
         $response = $this->postJson('/api/webhook/sync-companies', [
-            'companies' => [],
-            'areas'     => [],
+            'companies' => [['external_id' => 'c-1', 'name' => 'Test Co', 'municipality_external_id' => 'area-1']],
+            'areas'     => [['external_id' => 'area-1', 'name' => 'Athens']],
         ], ['X-Webhook-Secret' => $this->secret]);
 
         $response->assertStatus(200);

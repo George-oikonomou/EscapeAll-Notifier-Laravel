@@ -18,9 +18,9 @@ class CategorySeederTest extends TestCase
         $this->assertSame(24, Category::count());
 
         // Spot check a few entries
-        $this->assertDatabaseHas('categories', ['code' => 0, 'name' => 'Με Ηθοποιό']);
-        $this->assertDatabaseHas('categories', ['code' => 6, 'name' => 'Kids Friendly']);
-        $this->assertDatabaseHas('categories', ['code' => 21, 'name' => 'Φορητό παιχνίδι']);
+        $this->assertDatabaseHas('categories', ['code' => 0, 'slug' => 'actor']);
+        $this->assertDatabaseHas('categories', ['code' => 6, 'slug' => 'kids-friendly']);
+        $this->assertDatabaseHas('categories', ['code' => 21, 'slug' => 'portable-game']);
     }
 }
 

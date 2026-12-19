@@ -17,7 +17,7 @@ Room data comes from EscapeAll. Scheduled GitHub Actions scrape it with Node.js 
 
 | Workflow | Schedule |
 |---|---|
-| Check rooms with reminders and email users | Every 20 minutes |
+| Check rooms with reminders and email users | Every 20 minutes (GitHub often runs it later) |
 | Sync availability | Daily |
 | Sync companies and areas | Daily |
 | Refresh one room | When a user asks for it |
@@ -36,6 +36,8 @@ docker compose exec app php artisan ea:sync-companies-areas
 docker compose exec app php artisan rooms:sync-fast
 docker compose exec app php artisan availability:sync-fast
 ```
+
+Run the tests with `php artisan test`. They use SQLite, so MySQL is not needed.
 
 To run the workflows on your own copy, set the `WEBHOOK_URL` and `WEBHOOK_SECRET` repository secrets. On-demand refresh also needs `GITHUB_TOKEN` and `GITHUB_REPO` in `.env`.
 
