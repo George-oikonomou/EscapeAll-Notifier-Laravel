@@ -2,14 +2,27 @@ name: Sync Room Availability
 
 on:
   schedule:
-    # 01:00 UTC = 03:00 EET (Greek time)
-    - cron: '0 1 * * *'
+    # A quarter of the rooms every six hours. The part follows from the schedule
+    # and not from the clock, because GitHub often starts these hours late.
+    - cron: '17 1 * * *'  # part 1
+    - cron: '17 7 * * *'  # part 2
+    - cron: '17 13 * * *' # part 3
+    - cron: '17 19 * * *' # part 4
   workflow_dispatch:
+    inputs:
+      part:
+        description: 'Which quarter of the rooms to sync'
+        type: choice
+        options: ['1', '2', '3', '4']
+        default: '1'
+
+concurrency:
+  group: sync-availability
 
 jobs:
   sync-availability:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 350
 
     steps:
       - name: Checkout repository
@@ -33,6 +46,12 @@ jobs:
         env:
           WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
           WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
+          PART: >-
+            ${{ inputs.part
+            || (github.event.schedule == '17 7 * * *' && '2')
+            || (github.event.schedule == '17 13 * * *' && '3')
+            || (github.event.schedule == '17 19 * * *' && '4')
+            || '1' }}
           NODE_PATH: ${{ github.workspace }}/node/automation/node_modules
         run: |
           node sync-availability-webhook.js \
@@ -40,5 +59,7 @@ jobs:
             roomIdsUrl="${WEBHOOK_URL}/api/webhook/room-ids" \
             webhookSecret="${WEBHOOK_SECRET}" \
             months=10 \
-            batchSize=50 \
-            delayMs=1500
+            part="${PART}" parts=4 \
+            batchSize=10 \
+            delayMs=30000 \
+            maxMinutes=320

@@ -2,8 +2,11 @@
  * sync-availability-webhook.js
  *
  * Orchestrator for GitHub Actions: fetches room IDs from the Laravel webhook API,
- * then calls fetch-availability-fast.js in batches, accumulates all results,
- * and POSTs them to the sync-availability webhook endpoint.
+ * takes one part of the rooms (part 2 of 4, say), and for a few rooms at a time
+ * reads every month and POSTs them to the sync-availability webhook endpoint.
+ *
+ * The webhook replaces everything stored for a room, so a room is only sent when
+ * all its months were read. When EscapeAll refuses a request the run stops there.
  *
  * Usage:
  *   node sync-availability-webhook.js \
@@ -11,8 +14,10 @@
  *     roomIdsUrl=https://yourdomain.com/api/webhook/room-ids \
  *     webhookSecret=your-secret \
  *     months=10 \
- *     batchSize=50 \
- *     delayMs=1500
+ *     part=1 parts=4 \
+ *     batchSize=10 \
+ *     delayMs=30000 \
+ *     maxMinutes=320
  */
 
 const { execFileSync } = require('child_process');
@@ -30,17 +35,57 @@ const WEBHOOK_URL    = args.webhookUrl    || '';
 const ROOM_IDS_URL   = args.roomIdsUrl   || '';
 const WEBHOOK_SECRET = args.webhookSecret || '';
 const MONTHS         = parseInt(args.months    || '10', 10);
-const BATCH_SIZE     = parseInt(args.batchSize || '50', 10);
-const DELAY_MS       = parseInt(args.delayMs   || '1500', 10);
+const BATCH_SIZE     = parseInt(args.batchSize || '10', 10);
+const DELAY_MS       = parseInt(args.delayMs   || '30000', 10);
+const PART           = parseInt(args.part      || '1', 10);
+const PARTS          = parseInt(args.parts     || '1', 10);
+const MAX_MINUTES    = parseInt(args.maxMinutes || '320', 10);
 const DATE_BATCH_MONTHS = 2;
+const REFUSED = 3; // exit code of fetch-availability-fast.js
 
 if (!WEBHOOK_URL || !ROOM_IDS_URL || !WEBHOOK_SECRET) {
     console.error('[sync-avail] Missing required args: webhookUrl, roomIdsUrl, webhookSecret');
     process.exit(1);
 }
 
+if (!(PART >= 1 && PART <= PARTS)) {
+    console.error(`[sync-avail] part must be between 1 and ${PARTS}`);
+    process.exit(1);
+}
+
+/** Every PARTS-th room. Starts at another room each day, so a run that is cut short does not always miss the same ones. */
+function roomsOfPart(ids, day = Math.floor(Date.now() / 86400000)) {
+    const mine = [...ids].sort().filter((_, i) => i % PARTS === PART - 1);
+    const start = mine.length ? (day * 37) % mine.length : 0;
+    return [...mine.slice(start), ...mine.slice(0, start)];
+}
+
 function sleep(ms) {
     return new Promise(r => setTimeout(r, ms));
+}
+
+async function post(results, tries = 3) {
+    const body = JSON.stringify({ results, from: new Date().toISOString().split('T')[0] });
+    for (let attempt = 1; attempt <= tries; attempt++) {
+        try {
+            const res = await fetch(WEBHOOK_URL, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Accept': 'application/json',
+                    'X-Webhook-Secret': WEBHOOK_SECRET,
+                },
+                body,
+            });
+            const answer = (await res.text()).substring(0, 200);
+            console.error(`  ${res.ok ? '✓' : '✗'} Sent ${Object.keys(results).length} rooms: ${res.status} ${answer}`);
+            if (res.ok) return true;
+        } catch (err) {
+            console.error(`  ✗ Sending failed: ${err.message}`);
+        }
+        if (attempt < tries) await sleep(attempt * 3000);
+    }
+    return false;
 }
 
 (async () => {
@@ -60,8 +105,8 @@ function sleep(ms) {
         }
 
         const idsData = await idsRes.json();
-        const allExtIds = idsData.room_ids || [];
-        console.error(`[sync-avail] Got ${allExtIds.length} room IDs`);
+        const allExtIds = roomsOfPart(idsData.room_ids || []);
+        console.error(`[sync-avail] Part ${PART} of ${PARTS}: ${allExtIds.length} of ${(idsData.room_ids || []).length} rooms`);
 
         if (allExtIds.length === 0) {
             console.error('[sync-avail] No rooms to process');
@@ -87,132 +132,76 @@ function sleep(ms) {
 
         console.error(`[sync-avail] ${datePasses.length} date passes, ${BATCH_SIZE} rooms/batch, delay=${DELAY_MS}ms`);
 
-        // ── 3) Accumulate results across all passes and batches ──
-        const allResults = {}; // extId → days[]
-
-        const roomBatches = [];
-        for (let i = 0; i < allExtIds.length; i += BATCH_SIZE) {
-            roomBatches.push(allExtIds.slice(i, i + BATCH_SIZE));
-        }
-
+        // ── 3) Read a few rooms completely, send them, then take the next few ──
         const fetchScript = path.join(__dirname, 'fetch-availability-fast.js');
-        let totalCalls = 0;
-        const totalExpected = datePasses.length * roomBatches.length;
+        const deadline = Date.now() + MAX_MINUTES * 60000;
+        const timeout = BATCH_SIZE * (DELAY_MS + 30000) + 120000;
+        let sent = 0;
+        let refused = false;
+        let failed = false;
 
-        for (const pass of datePasses) {
-            console.error(`\n═══ Date pass: ${pass.from} → ${pass.until} ═══`);
+        for (let i = 0; i < allExtIds.length && !refused; i += BATCH_SIZE) {
+            if (Date.now() > deadline) {
+                console.error(`[sync-avail] Out of time after ${i} of ${allExtIds.length} rooms.`);
+                failed = true;
+                break;
+            }
+            const batch = allExtIds.slice(i, i + BATCH_SIZE);
+            console.error(`\n═══ Rooms ${i + 1}-${i + batch.length} of ${allExtIds.length} ═══`);
+            let rooms = Object.fromEntries(batch.map(id => [id, []]));
 
-            for (let bi = 0; bi < roomBatches.length; bi++) {
-                totalCalls++;
-                const batch = roomBatches[bi];
-                console.error(`  Batch ${bi + 1}/${roomBatches.length} (${batch.length} rooms) [${totalCalls}/${totalExpected}]`);
-
+            for (const [n, pass] of datePasses.entries()) {
+                if (i + n > 0) await sleep(DELAY_MS);
+                const ids = Object.keys(rooms);
+                if (ids.length === 0) break;
                 try {
-                    const output = execFileSync('node', [
+                    const results = JSON.parse(execFileSync('node', [
                         fetchScript,
                         `from=${pass.from}`,
                         `until=${pass.until}`,
-                        `serviceIds=${batch.join(',')}`,
+                        `serviceIds=${ids.join(',')}`,
                         'language=el',
                         'bookedBy=1',
                         'noGifts=false',
                         `delayMs=${DELAY_MS}`,
+                        'strict=1',
                     ], {
                         cwd: path.dirname(fetchScript),
                         env: {
                             ...process.env,
                             NODE_PATH: path.join(__dirname, '..', 'automation', 'node_modules'),
                         },
-                        timeout: 600000, // 10 min per batch
+                        stdio: ['ignore', 'pipe', 'inherit'],
+                        timeout,
                         maxBuffer: 100 * 1024 * 1024, // 100 MB
-                    });
+                    }).toString());
 
-                    const results = JSON.parse(output.toString());
-
-                    // Merge results — accumulate days across passes
-                    for (const [extId, days] of Object.entries(results)) {
-                        if (!Array.isArray(days) || days.length === 0) continue;
-                        if (!allResults[extId]) {
-                            allResults[extId] = [];
-                        }
-                        allResults[extId].push(...days);
-                    }
-
-                    console.error(`    ✓ Got data for ${Object.keys(results).length} rooms`);
+                    // A room that failed for any month is left as it is until its next turn.
+                    rooms = Object.fromEntries(ids.filter(id => Array.isArray(results[id])).map(id => [id, [...rooms[id], ...results[id]]]));
                 } catch (err) {
-                    console.error(`    ✗ Batch failed: ${err.message}`);
-                }
-            }
-        }
-
-        console.error(`\n[sync-avail] Finished scraping. ${Object.keys(allResults).length} rooms have data.`);
-
-        // ── 4) POST accumulated results to webhook in chunks ──
-        const POST_CHUNK_SIZE = 20; // rooms per POST request (keep payloads ≤~10 MB)
-        const fromDate = new Date().toISOString().split('T')[0];
-        const allExtIdKeys = Object.keys(allResults);
-
-        const postChunks = [];
-        for (let i = 0; i < allExtIdKeys.length; i += POST_CHUNK_SIZE) {
-            const keys = allExtIdKeys.slice(i, i + POST_CHUNK_SIZE);
-            const chunkResults = {};
-            for (const k of keys) chunkResults[k] = allResults[k];
-            postChunks.push(chunkResults);
-        }
-
-        console.error(`[sync-avail] Sending ${postChunks.length} chunks (${POST_CHUNK_SIZE} rooms each) to ${WEBHOOK_URL}...`);
-
-        let anyFailed = false;
-        const MAX_RETRIES = 3;
-
-        for (let ci = 0; ci < postChunks.length; ci++) {
-            const payload = {
-                results: postChunks[ci],
-                from: fromDate,
-            };
-
-            const payloadStr = JSON.stringify(payload);
-            const sizeMB = (payloadStr.length / (1024 * 1024)).toFixed(1);
-            console.error(`  Chunk ${ci + 1}/${postChunks.length} (${Object.keys(postChunks[ci]).length} rooms, ${sizeMB} MB)...`);
-
-            let chunkOk = false;
-            for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
-                try {
-                    const res = await fetch(WEBHOOK_URL, {
-                        method: 'POST',
-                        headers: {
-                            'Content-Type': 'application/json',
-                            'Accept': 'application/json',
-                            'X-Webhook-Secret': WEBHOOK_SECRET,
-                        },
-                        body: payloadStr,
-                    });
-
-                    const body = await res.text();
-
-                    if (!res.ok) {
-                        console.error(`    ✗ Chunk ${ci + 1} attempt ${attempt}/${MAX_RETRIES} failed: ${res.status} ${body.substring(0, 200)}`);
-                        if (attempt < MAX_RETRIES) await sleep(attempt * 3000);
-                    } else {
-                        console.error(`    ✓ Chunk ${ci + 1} OK: ${body.substring(0, 200)}`);
-                        chunkOk = true;
-                        break;
-                    }
-                } catch (err) {
-                    console.error(`    ✗ Chunk ${ci + 1} attempt ${attempt}/${MAX_RETRIES} fetch error: ${err.message}`);
-                    if (attempt < MAX_RETRIES) await sleep(attempt * 3000);
+                    refused = err.status === REFUSED;
+                    failed = true;
+                    if (!refused) console.error(`  ✗ Rooms skipped: ${err.message}`);
+                    rooms = {};
+                    break;
                 }
             }
 
-            if (!chunkOk) anyFailed = true;
+            const complete = Object.fromEntries(Object.entries(rooms).filter(([, days]) => days.length > 0));
+            const count = Object.keys(complete).length;
+            if (count === 0) continue;
+            if (await post(complete)) {
+                sent += count;
+            } else {
+                failed = true;
+            }
         }
 
-        if (anyFailed) {
-            console.error('[sync-avail] Some chunks failed!');
-            process.exitCode = 1;
-        } else {
-            console.error(`[sync-avail] All ${postChunks.length} chunks sent successfully.`);
+        console.error(`\n[sync-avail] Updated ${sent} of ${allExtIds.length} rooms.`);
+        if (refused) {
+            console.error('::error::EscapeAll refused the requests (403 or 429), so the run stopped. Rooms not reached keep their old availability.');
         }
+        if (failed) process.exitCode = 1;
     } catch (err) {
         console.error(`[sync-avail] Fatal error: ${err.message}`);
         process.exitCode = 1;

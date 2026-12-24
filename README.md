@@ -18,7 +18,7 @@ Room data comes from EscapeAll. Scheduled GitHub Actions scrape it with Node.js 
 | Workflow | Schedule |
 |---|---|
 | Check rooms with reminders and email users | Every 20 minutes (GitHub often runs it later) |
-| Sync availability | Daily |
+| Sync availability | Every 6 hours, a quarter of the rooms each time |
 | Sync companies and areas | Daily |
 | Refresh one room | When a user asks for it |
 

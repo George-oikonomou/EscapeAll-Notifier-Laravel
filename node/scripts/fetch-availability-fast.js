@@ -9,7 +9,10 @@
  *   node fetch-availability-fast.js \
  *     from=2026-02-22 until=2026-04-22 \
  *     serviceIds=uuid1,uuid2,uuid3 \
- *     language=el bookedBy=1 noGifts=false delayMs=1500
+ *     language=el bookedBy=1 noGifts=false delayMs=1500 strict=0
+ *
+ * strict=1 leaves failed rooms out of the result, and stops with exit code 3 as
+ * soon as EscapeAll refuses a request (403 or 429).
  */
 
 const { chromium } = require('playwright-extra');
@@ -30,6 +33,8 @@ const LANGUAGE    = args.language    || 'el';
 const BOOKED_BY   = args.bookedBy   || '1';
 const NO_GIFTS    = args.noGifts    || 'false';
 const DELAY_MS    = parseInt(args.delayMs || '1500', 10);
+const STRICT      = args.strict === '1';
+const REFUSED     = 3;
 
 if (!FROM_DATE || !UNTIL_DATE || SERVICE_IDS.length === 0) {
     console.error('Usage: node fetch-availability-fast.js from=YYYY-MM-DD until=YYYY-MM-DD serviceIds=id1,id2,...');
@@ -112,11 +117,15 @@ function formatApiDate(dateStr) {
                 } else {
                     console.error(`  [${i + 1}/${SERVICE_IDS.length}] ${serviceId}: error ${res.error}`);
                     if (res.body) console.error(`    Response body: ${res.body}`);
-                    results[serviceId] = [];
+                    if (!STRICT) results[serviceId] = [];
+                    if (STRICT && [403, 429].includes(res.error)) {
+                        process.exitCode = REFUSED;
+                        return;
+                    }
                 }
             } catch (err) {
                 console.error(`  [${i + 1}/${SERVICE_IDS.length}] ${serviceId}: ${err.message}`);
-                results[serviceId] = [];
+                if (!STRICT) results[serviceId] = [];
             }
 
             if (i < SERVICE_IDS.length - 1) {
